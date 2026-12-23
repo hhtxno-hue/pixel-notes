@@ -1,13 +1,6 @@
 name: Deploy to Cloudflare (Worker & Pages)
 
 on:
-  push:
-    branches:
-      - main
-      - master
-    paths-ignore:
-      - '**.md'
-      - '.gitignore'
   workflow_dispatch:
     inputs:
       deploy_target:
@@ -15,17 +8,32 @@ on:
         required: true
         type: choice
         options:
-          - worker
           - pages
-        default: worker
+          - worker
+        default: pages
       deploy_version:
         description: 'Code Format'
         required: true
         type: choice
         options:
-          - normal
           - encoded
-        default: normal
+          - normal
+        default: encoded
+      project_name:
+        description: 'Neutral Project Name (lowercase, numbers, hyphens)'
+        required: true
+        type: string
+        default: pixel-notes
+      db_name:
+        description: 'Neutral D1 Database Name (lowercase, numbers, hyphens)'
+        required: true
+        type: string
+        default: notes-store-db
+      extra_obfuscate:
+        description: 'Add 2nd obfuscation layer (javascript-obfuscator, random seed)'
+        required: true
+        type: boolean
+        default: true
       create_d1_if_missing:
         description: 'Auto-create D1 database if D1_DATABASE_ID secret is not set'
         required: true
@@ -69,28 +77,31 @@ jobs:
       - name: Validate Source Code
         run: npm run build
 
-      - name: Setup D1 Database ID
+      - name: Apply Neutral Names & Setup D1 Database
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
-          AUTO_CREATE: ${{ github.event_name == 'workflow_dispatch' && inputs.create_d1_if_missing || true }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          DB_NAME: ${{ inputs.db_name }}
+          AUTO_CREATE: ${{ inputs.create_d1_if_missing }}
         run: |
+          echo "[*] Updating wrangler.toml with neutral names..."
+          sed -i -E "s/^([[:space:]]*)name[[:space:]]*=[[:space:]]*\".*\"/\1name = \"${PROJECT_NAME}\"/" wrangler.toml
+          sed -i -E "s/^([[:space:]]*)database_name[[:space:]]*=[[:space:]]*\".*\"/\1database_name = \"${DB_NAME}\"/" wrangler.toml
+
           TARGET_ID="${D1_DATABASE_ID}"
 
-          # If D1_DATABASE_ID secret is not provided and credentials exist, auto-create or find D1
           if [ -z "$TARGET_ID" ] && [ -n "$CLOUDFLARE_API_TOKEN" ] && [ "$AUTO_CREATE" = "true" ]; then
-            echo "[*] D1_DATABASE_ID secret not set. Checking or creating D1 database 'nahan-db' via Wrangler..."
-            CREATE_OUTPUT=$(npx wrangler d1 create nahan-db 2>&1 || true)
+            echo "[*] Checking or creating D1 database '${DB_NAME}'..."
+            CREATE_OUTPUT=$(npx wrangler d1 create "${DB_NAME}" 2>&1 || true)
             echo "$CREATE_OUTPUT"
-            
-            # Extract database_id from output UUID
-            FOUND_ID=$(echo "$CREATE_OUTPUT" | grep -oE "database_id = \"[0-9a-fA-F-]{36}\"" | cut -d'"' -f2 || true)
+
+            FOUND_ID=$(echo "$CREATE_OUTPUT" | grep -oE 'database_id = "[0-9a-fA-F-]{36}"' | cut -d'"' -f2 | head -n1 || true)
             if [ -z "$FOUND_ID" ]; then
-              # Try searching existing databases
-              FOUND_ID=$(npx wrangler d1 list --json 2>/dev/null | grep -B 2 -A 5 '"name": "nahan-db"' | grep -oE '"uuid": "[0-9a-fA-F-]{36}"' | head -n1 | cut -d'"' -f4 || true)
+              FOUND_ID=$(npx wrangler d1 list --json 2>/dev/null | jq -r --arg name "$DB_NAME" '.[] | select(.name == $name) | .uuid' | head -n1 || true)
             fi
-            
+
             if [ -n "$FOUND_ID" ]; then
               TARGET_ID="$FOUND_ID"
               echo "[+] Found/Created D1 Database ID: $TARGET_ID"
@@ -98,24 +109,58 @@ jobs:
           fi
 
           if [ -n "$TARGET_ID" ]; then
-            echo "[*] Injecting D1 Database ID ($TARGET_ID) into wrangler.toml..."
+            echo "[*] Injecting D1 Database ID into wrangler.toml and exporting TARGET_ID..."
             sed -i "s/YOUR_D1_DATABASE_ID_HERE/$TARGET_ID/g" wrangler.toml
             sed -i "s/D1_DATABASE_ID_PLACEHOLDER/$TARGET_ID/g" wrangler.toml
+            echo "TARGET_ID=$TARGET_ID" >> "$GITHUB_ENV"
           else
-            echo "[!] Warning: No D1_DATABASE_ID specified or created. Database operations will use fallback."
+            echo "[!] Warning: No D1_DATABASE_ID found or created."
           fi
 
-      - name: Prepare Encoded Code (if requested)
-        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.deploy_version == 'encoded') }}
+      - name: Prepare Encoded Code (Double Obfuscation)
+        if: ${{ inputs.deploy_version == 'encoded' }}
+        env:
+          EXTRA_OBF: ${{ inputs.extra_obfuscate }}
         run: |
-          echo "[*] Bundling and obfuscating code with worker_convertor.py..."
+          echo "[*] Layer 1: Bundling and obfuscating with worker_convertor.py..."
           python3 worker_convertor.py encode --bundle -o worker.encoded.js
+          ls -lh worker.encoded.js
+
+          if [ "$EXTRA_OBF" = "true" ]; then
+            RAND_SEED=$(shuf -i 100000-999999999 -n 1)
+            echo "[*] Layer 2: Applying javascript-obfuscator (seed=${RAND_SEED})..."
+            if npx --yes javascript-obfuscator worker.encoded.js \
+              --output worker.obf.js \
+              --target browser-no-eval \
+              --compact true \
+              --identifier-names-generator hexadecimal \
+              --rename-globals false \
+              --rename-properties false \
+              --string-array true \
+              --string-array-encoding base64 \
+              --string-array-threshold 0.75 \
+              --string-array-shuffle true \
+              --string-array-rotate true \
+              --split-strings false \
+              --control-flow-flattening false \
+              --dead-code-injection false \
+              --self-defending false \
+              --debug-protection false \
+              --seed "$RAND_SEED" && [ -s worker.obf.js ]; then
+              mv worker.obf.js worker.encoded.js
+              echo "[+] Layer 2 obfuscation succeeded."
+              ls -lh worker.encoded.js
+            else
+              echo "[!] Layer 2 skipped (keeping Layer 1 worker_convertor.py output)."
+              rm -f worker.obf.js
+            fi
+          fi
+
           sed -i 's/main = "worker.js"/main = "worker.encoded.js"/g' wrangler.toml
           echo "[+] worker.encoded.js prepared and wrangler.toml updated."
 
-      # Deploy as Cloudflare Worker
       - name: Deploy Cloudflare Worker
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.deploy_target == 'worker' }}
+        if: ${{ inputs.deploy_target == 'worker' }}
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -124,11 +169,14 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
-      # Deploy as Cloudflare Pages
       - name: Deploy Cloudflare Pages
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy_target == 'pages' }}
+        if: ${{ inputs.deploy_target == 'pages' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PROJECT_NAME: ${{ inputs.project_name }}
         run: |
-          echo "[*] Preparing Cloudflare Pages bundle..."
+          echo "[*] Preparing Cloudflare Pages bundle for '${PROJECT_NAME}'..."
           mkdir -p dist_pages
           cp index.html dist_pages/index.html 2>/dev/null || true
           cp dashboard.html dist_pages/dashboard.html 2>/dev/null || true
@@ -137,42 +185,25 @@ jobs:
           if [ "${{ inputs.deploy_version }}" = "encoded" ]; then
             cp worker.encoded.js dist_pages/_worker.js
           else
-            # Bundle modular codebase into single _worker.js for Pages
             npx wrangler deploy --dry-run --outdir=tmp_bundle
             cp tmp_bundle/worker.js dist_pages/_worker.js
             rm -rf tmp_bundle
           fi
 
-          # Configure wrangler.toml for Pages: remove main and add pages_build_output_dir
           sed -i '/^main\s*=/d' wrangler.toml
           sed -i '/^name =/a pages_build_output_dir = "dist_pages"' wrangler.toml
 
-          # Ensure project exists
-          npx wrangler pages project create nahan-gateway --production-branch=main || true
+          echo "[*] Ensuring Pages project '${PROJECT_NAME}' exists..."
+          npx wrangler pages project create "${PROJECT_NAME}" --production-branch=main || true
 
-          echo "[*] Deploying to Cloudflare Pages..."
-          npx wrangler pages deploy dist_pages --project-name=nahan-gateway
-
-          # Automatically bind D1 to Pages project via REST API if database ID is known
           if [ -n "${TARGET_ID}" ] && [ -n "${CLOUDFLARE_API_TOKEN}" ] && [ -n "${CLOUDFLARE_ACCOUNT_ID}" ]; then
-            echo "[*] Binding D1 database ${TARGET_ID} to Pages project via REST API..."
-            curl -s -X PATCH "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/nahan-gateway" \
+            echo "[*] Binding D1 database (${TARGET_ID}) & nodejs_compat before deploy..."
+            BIND_RESP=$(curl -s -X PATCH "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${PROJECT_NAME}" \
               -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
               -H "Content-Type: application/json" \
-              --data "{\"deployment_configs\":{\"production\":{\"d1_databases\":{\"IOT_DB\":{\"id\":\"${TARGET_ID}\"}},\"compatibility_flags\":[\"nodejs_compat\"]},\"preview\":{\"d1_databases\":{\"IOT_DB\":{\"id\":\"${TARGET_ID}\"}},\"compatibility_flags\":[\"nodejs_compat\"]}}}" || true
+              --data "{\"deployment_configs\":{\"production\":{\"d1_databases\":{\"IOT_DB\":{\"id\":\"${TARGET_ID}\"}},\"compatibility_flags\":[\"nodejs_compat\"]},\"preview\":{\"d1_databases\":{\"IOT_DB\":{\"id\":\"${TARGET_ID}\"}},\"compatibility_flags\":[\"nodejs_compat\"]}}}" || true)
+            echo "[*] D1 binding API success: $(echo "$BIND_RESP" | jq -r '.success // "unknown"')"
           fi
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
-      - name: Sync Optional Worker Secrets
-        if: false
-        run: |
-          echo "[*] Setting BOT_TOKEN secret..."
-          echo "${{ secrets.BOT_TOKEN }}" | npx wrangler secret put BOT_TOKEN || true
-          if [ -n "${{ secrets.ADMIN_CHAT_ID }}" ]; then
-            echo "${{ secrets.ADMIN_CHAT_ID }}" | npx wrangler secret put ADMIN_CHAT_ID || true
-          fi
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          echo "[*] Deploying to Cloudflare Pages..."
+          npx wrangler pages deploy dist_pages --project-name="${PROJECT_NAME}" --commit-dirty=true
