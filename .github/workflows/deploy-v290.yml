@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       project_name:
-        description: 'New Pages Project Name'
+        description: 'Pages Project Name'
         required: true
         type: string
         default: v2-app-26
@@ -23,19 +23,12 @@ jobs:
         with:
           node-version: 20
 
-      - name: Download Official Nahan v2.9.0
+      - name: Download Official Nahan v2.9.0 (_worker.js)
         run: |
           mkdir -p dist_pages
           echo '<!doctype html><html><head><title>App</title></head><body>ok</body></html>' > dist_pages/index.html
           BASE="https://raw.githubusercontent.com/itsyebekhe/nahan/29dbbe634b24bacdd1fd8c29775623e538357241"
-          if curl -fsSL "$BASE/_worker.encode.js" -o dist_pages/_worker.js && [ -s dist_pages/_worker.js ]; then
-            echo "[+] Downloaded v2.9.0 _worker.encode.js"
-          elif curl -fsSL "$BASE/_worker.js" -o dist_pages/_worker.js && [ -s dist_pages/_worker.js ]; then
-            echo "[+] Downloaded v2.9.0 _worker.js"
-          else
-            echo "[-] Failed to download v2.9.0 file"
-            exit 1
-          fi
+          curl -fsSL "$BASE/_worker.js" -o dist_pages/_worker.js
           ls -lh dist_pages/_worker.js
 
       - name: Setup D1 & Deploy to Cloudflare Pages
@@ -51,11 +44,19 @@ jobs:
           if [ -z "$TARGET_ID" ]; then
             TARGET_ID=$(npx --yes wrangler@3 d1 list --json 2>/dev/null | jq -r --arg name "$DB_NAME" '.[] | select(.name == $name) | .uuid' | head -n1 || true)
           fi
+          echo "[*] D1 ID: ${TARGET_ID:-NOT_FOUND}"
+
           npx --yes wrangler@3 pages project create "$PROJECT_NAME" --production-branch=main || true
+
           if [ -n "$TARGET_ID" ]; then
-            curl -s -X PATCH "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${PROJECT_NAME}" \
+            BIND=$(curl -s -X PATCH "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${PROJECT_NAME}" \
               -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
               -H "Content-Type: application/json" \
-              --data "{\"deployment_configs\":{\"production\":{\"d1_databases\":{\"IOT_DB\":{\"id\":\"${TARGET_ID}\"}},\"compatibility_flags\":[\"nodejs_compat\"]},\"preview\":{\"d1_databases\":{\"IOT_DB\":{\"id\":\"${TARGET_ID}\"}},\"compatibility_flags\":[\"nodejs_compat\"]}}}" || true
+              --data "{\"deployment_configs\":{\"production\":{\"d1_databases\":{\"IOT_DB\":{\"id\":\"${TARGET_ID}\"}},\"compatibility_flags\":[\"nodejs_compat\"]},\"preview\":{\"d1_databases\":{\"IOT_DB\":{\"id\":\"${TARGET_ID}\"}},\"compatibility_flags\":[\"nodejs_compat\"]}}}" || true)
+            echo "[*] D1 bind success: $(echo "$BIND" | jq -r '.success // "unknown"')"
+            echo "$BIND" | jq -r 'if .success == false then .errors else empty end' || true
+          else
+            echo "[!] Warning: D1 database ID not found, bind IOT_DB manually in Cloudflare Pages Settings -> Bindings"
           fi
+
           npx --yes wrangler@3 pages deploy dist_pages --project-name="$PROJECT_NAME" --commit-dirty=true
